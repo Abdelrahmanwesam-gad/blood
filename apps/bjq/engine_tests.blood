@@ -1654,3 +1654,43 @@ test "typed Option<u64> stream stops distinguish Some(0), Some(2), and None" {
     assert run_filter("[path(skip(infinite; .a, .b))]", "{\"a\":1,\"b\":2}", true)? == "[]"
     assert run_filter("[path(nth(infinite; .a, .b))]", "{\"a\":1,\"b\":2}", true)? == "[]"
 }
+
+test "deep recursive generators, bounded repeat, and exact integer range sinks" {
+    // Both tail-recursive and bracketed recursive generators exceed the 8 MiB native-stack cap.
+    assert run_filter(
+        "def upto(\u{24}m): if . < \u{24}m then ., (. + 1 | upto(\u{24}m)) end; 0 | [upto(8192)] | [length, first, last]",
+        "null", true,
+    )? == "[8193,0,8192]"
+    assert run_filter(
+        "def pyr(\u{24}m): def rec: if . < \u{24}m then ., (. + 1 | rec), . end; rec; 0 | [pyr(10000)] | [length, .[0], .[10000], .[-1]]",
+        "null", true,
+    )? == "[20001,0,10000,0]"
+    assert run_filter(
+        "def down(\u{24}n): if \u{24}n <= 0 then 0 else down(\u{24}n - 1) end; [down(10000), (0 | down(10000))]",
+        "null", true,
+    )? == "[0,0]"
+    // Container-reading recursion stays borrowed instead of cloning at each level.
+    assert run_filter(
+        "def leaves: if type == \"array\" then .[] | leaves else . end; null | setpath([range(40)|0]; [range(100)]) | [leaves] | length",
+        "null", true,
+    )? == "100"
+    // Bounded repeat past MAX_LOOP_STEPS succeeds; silent, nested-limit, and unbounded loops still fault.
+    assert run_filter("[limit(1048576; repeat(1))] | length", "null", true)? == "1048576"
+    assert run_filter("[limit(1000005; repeat(1) | . + 1)] | [length, last]", "null", true)? == "[1000005,2]"
+    assert fault_kind_deep("[limit(1; repeat(empty))]", "null", DEFAULT_STACK_BYTES) is .Runtime
+    assert fault_kind_deep("[limit(1; repeat(limit(1; 1) | empty))]", "null", DEFAULT_STACK_BYTES) is .Runtime
+    assert fault_kind_deep("[limit(1; def f: (limit(1; 1) | empty), f; f)]", "null", DEFAULT_STACK_BYTES) is .Runtime
+    assert fault_kind_deep("[nth(infinite; repeat(1))]", "null", DEFAULT_STACK_BYTES) is .Runtime
+    assert fault_kind_deep("def f: 1, f; last(f)", "null", DEFAULT_STACK_BYTES) is .Runtime
+    assert fault_kind_deep("def f: 1, f; [f] | length", "null", DEFAULT_STACK_BYTES) is .Runtime
+    // Exact integer range sinks preserve literal-zero first element and guard u64 count overflow.
+    assert run_filter("[last(range(0; 1)) | -., (last(range(0; 5)))]", "null", true)? == "[0,4]"
+    assert run_filter("[last(range(10; 0; -3)), ([range(10; 0; -3)] | length)]", "null", true)? == "[1,4]"
+    assert run_filter("last(range(0; 0))", "null", true)? == ""
+    assert run_filter("try ([range(18447) | range(999999999999999)] | length) catch \"ok\"", "null", true)? == "\"ok\""
+    assert run_filter("last(range(18447) | range(999999999999999))", "null", true)? == "999999999999998"
+    assert run_filter("last((range(18447) | range(999999999999999)), limit(2; 5, 7, 9))", "null", true)? == "7"
+    assert run_filter("last((range(18447) | range(999999999999999)), try limit(5; 1, error(\"x\")))", "null", true)? == "1"
+    assert run_filter("try ([range(2049) | limit(9007199254740991; repeat(1))] | length) catch \"ok\"", "null", true)? == "\"ok\""
+    assert run_filter("try ([range(2049)] | map(limit(9007199254740991; repeat(1))) | length) catch \"ok\"", "null", true)? == "\"ok\""
+}
