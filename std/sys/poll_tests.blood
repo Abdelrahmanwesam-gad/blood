@@ -25,6 +25,7 @@ priv extern service PollTestPipeSys {
     fn pipe_write(fd: i32, byte: PollTestByte, count: u64) -> i64 fails { std.os.Errno } = "write";
     fn pipe_read(fd: i32, mut byte: PollTestByte, count: u64) -> i64 fails { std.os.Errno } = "read";
     fn pipe_close(fd: i32) -> i32 fails { std.os.Errno } = "close";
+    fn pipe_dup2(oldfd: i32, newfd: i32) -> i32 fails { std.os.Errno } = "dup2"
 }
 
 test "test poll registers, reports what a test says is ready, and refills its list in place" {
@@ -1287,6 +1288,138 @@ test "system poll modify with unchanged token and InterestFlag.Edge rearms alrea
         assert out[0].token == tok_w && out[0].writable
         assert std.sys.Poll.wait(mut p, mut out, Option.Some(0))? == 0
         std.sys.Poll.deregister(mut p, ends.write_fd)?
+    }
+}
+
+/// Returns whether `Poll.register` rejects `fd` with `IoKind.Exists`.
+priv fn poll_register_is_exists(
+    mut p: std.sys.Poller,
+    fd: i32,
+    token: std.sys.Token,
+    interest: std.sys.Interest,
+) -> bool needs { std.sys.Poll } {
+    try {
+        std.sys.Poll.register(mut p, fd, token, interest)?
+        false
+    } catch {
+        std.sys.IoError { kind, .. } => kind.eq(std.sys.IoKind.Exists),
+    }
+}
+
+test "duplicate Poll.register fails with Exists without rearming or dropping edge events" {
+    if std.os.target() is .Windows { return }
+    provide { std.sys.Poll.Live, PollTestPipeSys } {
+        let p = std.sys.Poll.open()?
+        defer { let _ = try std.sys.Poll.close(mut p) }
+        let ends = PollTestFdPair { read_fd: -1, write_fd: -1 }
+        let _ = PollTestPipeSys.pipe(mut ends)?
+        let w_open = true
+        defer {
+            let _ = try PollTestPipeSys.pipe_close(ends.read_fd)
+            if w_open { let _ = try PollTestPipeSys.pipe_close(ends.write_fd) }
+        }
+        let tok_r = std.sys.Token { raw: 42 }
+        let tok_w = std.sys.Token { raw: 43 }
+        let tok_dup = std.sys.Token { raw: 99 }
+        let r_edge = std.sys.Interest.of(.Readable).with(.Edge)
+        let w_edge = std.sys.Interest.of(.Writable).with(.Edge)
+        let rw_edge = std.sys.Interest.of(.Readable).with(.Writable).with(.Edge)
+        let r_level = std.sys.Interest.of(.Readable)
+        let out: Vec<std.sys.PollEvent> = Vec.with_capacity(8)
+
+        // Pending read edge survives a failed duplicate register with its original token.
+        assert PollTestPipeSys.pipe_write(ends.write_fd, PollTestByte { byte: 1 }, 1)? == 1
+        std.sys.Poll.register(mut p, ends.read_fd, tok_r, r_edge)?
+        assert poll_register_is_exists(mut p, ends.read_fd, tok_dup, r_edge)
+        assert std.sys.Poll.wait(mut p, mut out, .Some(1_000_000_000))? == 1
+        assert out[0].token == tok_r
+        assert out[0].readable
+        assert std.sys.Poll.wait(mut p, mut out, .Some(0))? == 0
+
+        // Delivered read edge stays quiet after a failed duplicate register while byte 1 remains
+        // unread; draining and writing byte 2 then fires once with the original token.
+        assert poll_register_is_exists(mut p, ends.read_fd, tok_dup, r_edge)
+        assert std.sys.Poll.wait(mut p, mut out, .Some(0))? == 0
+        let sink = PollTestByte { byte: 0 }
+        assert PollTestPipeSys.pipe_read(ends.read_fd, mut sink, 1)? == 1
+        assert PollTestPipeSys.pipe_write(ends.write_fd, PollTestByte { byte: 2 }, 1)? == 1
+        assert std.sys.Poll.wait(mut p, mut out, .Some(1_000_000_000))? == 1
+        assert out[0].token == tok_r
+        assert out[0].readable
+        assert std.sys.Poll.wait(mut p, mut out, .Some(0))? == 0
+
+        // Write edge stays quiet after a failed duplicate, and across W|Edge -> RW|Edge -> W|Edge
+        // sentinel migrations on a descriptor that is genuinely writable on macOS and Linux.
+        std.sys.Poll.register(mut p, ends.write_fd, tok_w, w_edge)?
+        assert std.sys.Poll.wait(mut p, mut out, .Some(1_000_000_000))? == 1
+        assert out[0].token == tok_w
+        assert out[0].writable
+        assert std.sys.Poll.wait(mut p, mut out, .Some(0))? == 0
+        assert poll_register_is_exists(mut p, ends.write_fd, tok_dup, r_edge)
+        assert std.sys.Poll.wait(mut p, mut out, .Some(0))? == 0
+        for next_w in [rw_edge, w_edge] {
+            std.sys.Poll.modify(mut p, ends.write_fd, tok_w, next_w)?
+            let nw = std.sys.Poll.wait(mut p, mut out, .Some(1_000_000_000))?
+            let saw_w = false
+            for i in 0..nw {
+                if out[i].token == tok_w && out[i].writable { saw_w = true }
+            }
+            assert saw_w
+            assert std.sys.Poll.wait(mut p, mut out, .Some(0))? == 0
+            assert poll_register_is_exists(mut p, ends.write_fd, tok_dup, next_w)
+            assert std.sys.Poll.wait(mut p, mut out, .Some(0))? == 0
+        }
+
+        // Token change (R|Edge -> R|Edge) and R|Edge -> RW|Edge -> R (level) -> R|Edge preserve
+        // real read readiness and keep duplicate rejection non-rearming.
+        let tok_r2 = std.sys.Token { raw: 44 }
+        for next_r in [r_edge, rw_edge, r_level, r_edge] {
+            std.sys.Poll.modify(mut p, ends.read_fd, tok_r2, next_r)?
+            let nr = std.sys.Poll.wait(mut p, mut out, .Some(1_000_000_000))?
+            let saw_r = false
+            for i in 0..nr {
+                if out[i].token == tok_r2 && out[i].readable { saw_r = true }
+            }
+            assert saw_r
+            if next_r.contains(.Edge) {
+                assert std.sys.Poll.wait(mut p, mut out, .Some(0))? == 0
+                assert poll_register_is_exists(mut p, ends.read_fd, tok_dup, next_r)
+                assert std.sys.Poll.wait(mut p, mut out, .Some(0))? == 0
+            } else {
+                assert poll_register_is_exists(mut p, ends.read_fd, tok_dup, r_edge)
+                assert std.sys.Poll.wait(mut p, mut out, .Some(0))? == 1
+                assert out[0].token == tok_r2
+            }
+        }
+
+        // Delivered EOF edge stays quiet after a failed duplicate register.
+        std.sys.Poll.deregister(mut p, ends.write_fd)?
+        w_open = false
+        let _ = PollTestPipeSys.pipe_close(ends.write_fd)?
+        assert std.sys.Poll.wait(mut p, mut out, .Some(1_000_000_000))? == 1
+        assert out[0].token == tok_r2
+        assert out[0].hangup
+        assert std.sys.Poll.wait(mut p, mut out, .Some(0))? == 0
+        assert poll_register_is_exists(mut p, ends.read_fd, tok_dup, r_edge)
+        assert std.sys.Poll.wait(mut p, mut out, .Some(0))? == 0
+
+        // Deregister allows fresh registration; replacing the fd via dup2 without deregistering
+        // also allows registering the reused descriptor number and receiving its events.
+        std.sys.Poll.deregister(mut p, ends.read_fd)?
+        std.sys.Poll.register(mut p, ends.read_fd, tok_r, r_edge)?
+        let fresh = PollTestFdPair { read_fd: -1, write_fd: -1 }
+        let _ = PollTestPipeSys.pipe(mut fresh)?
+        defer {
+            let _ = try PollTestPipeSys.pipe_close(fresh.read_fd)
+            let _ = try PollTestPipeSys.pipe_close(fresh.write_fd)
+        }
+        let _ = PollTestPipeSys.pipe_dup2(fresh.read_fd, ends.read_fd)?
+        std.sys.Poll.register(mut p, ends.read_fd, tok_dup, r_edge)?
+        assert poll_register_is_exists(mut p, ends.read_fd, tok_r, r_edge)
+        assert PollTestPipeSys.pipe_write(fresh.write_fd, PollTestByte { byte: 3 }, 1)? == 1
+        assert std.sys.Poll.wait(mut p, mut out, .Some(1_000_000_000))? == 1
+        assert out[0].token == tok_dup
+        assert out[0].readable
     }
 }
 
