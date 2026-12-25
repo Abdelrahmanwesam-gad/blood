@@ -228,9 +228,9 @@ priv const ROOT_LINUX_PIDFD_STATE: u64 = 260
 pub const ROOT_HOT_TBL_BASE: u64 = 264u64;
 pub const ROOT_HOT_TBL_BUMP: u64 = 272u64;
 pub const ROOT_HOT_TBL_FREE: u64 = 280u64;
-/// Unused slot left by the removed native-comptime `clang` path cache (still listed in
-/// `std/rt/slab_tests.blood`).
-pub const ROOT_COMPTIME_CC_CACHE: u64 = 288u64;
+/// Once-per-process bitmask suppressing duplicate cache-directory fallback warnings (`u64`:
+/// bit 0 directory fallback, bit 1 invalid env-var fallback; `compiler/drive_core/paths.blood`).
+pub const ROOT_CACHE_WARN_ONCE: u64 = 288
 pub const ROOT_HOT_DLADDR_FP: u64 = 296u64;
 /// Unused slot left by the removed native-comptime `worker_exe_key` cache (still listed in
 /// `std/rt/slab_tests.blood`).
