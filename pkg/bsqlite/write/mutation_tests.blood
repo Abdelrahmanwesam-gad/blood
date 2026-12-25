@@ -3661,3 +3661,115 @@ test "rollback keeps committed index coverage and drops uncommitted coverage" {
         assert connection_int(mut db, "SELECT n FROM items WHERE key = 'k1'")? == 1006i64
     }
 }
+
+test "INSERT VALUES evaluates subqueries with SQLite snapshot, cache, and FK parity" {
+    provide { std.sys.MemFs } {
+        let db = Database.open_writer("/db", "")?
+        defer Database.close(move db)
+        let _ = db.exec("CREATE TABLE s (v INTEGER); INSERT INTO s VALUES (10), (20), (30)")?
+        let _ = db.exec("CREATE TABLE t (id INTEGER PRIMARY KEY, k TEXT NOT NULL, a INTEGER)")?
+        let _ = db.exec("INSERT INTO t (k, a) VALUES ('lit', 1)")?
+        let _ = db.exec("INSERT INTO t (k, a) VALUES ('scalar', ((/* c */ SELECT 2)))")?
+        let _ = db.exec("INSERT INTO t (k, a) VALUES ('self', (SELECT max(a) FROM t))")?
+        let _ = db.exec("INSERT INTO t (k, a) VALUES ('empty', (SELECT v FROM s WHERE 0))")?
+        let _ = db.exec("INSERT INTO t (k, a) VALUES ('first', (SELECT v FROM s ORDER BY v DESC))")?
+        let _ = db.exec("INSERT INTO t (k, a) VALUES ('expr', 1 + (SELECT count(*) FROM s))")?
+        let _ = db.exec("INSERT INTO t (k, a) VALUES ('ex1', EXISTS (SELECT 1 FROM s))")?
+        let _ = db.exec("INSERT INTO t (k, a) VALUES ('ex0', EXISTS (SELECT 1 FROM s WHERE 0))")?
+        let _ = db.exec("INSERT INTO t (k, a) VALUES ('in1', 20 IN (SELECT v FROM s))")?
+        let _ = db.exec("INSERT INTO t (k, a) VALUES ('in0', 99 IN (SELECT v FROM s))")?
+        let _ = db.exec("INSERT INTO t (k, a) VALUES ('nin', 99 NOT IN (SELECT NULL))")?
+        let _ = db.exec("INSERT INTO t (k, a) VALUES ('bin', 10 IN s), ('bnin', 99 NOT IN main.s)")?
+        let _ = db.exec("INSERT INTO t (k, a) VALUES ('nv', (VALUES (42)))")?
+        let cte = "(WITH c(x) AS (SELECT 7) SELECT x FROM c)"
+        let _ = db.exec("INSERT INTO t (k, a) VALUES ('cte', $cte)")?
+        let _ = db.exec("INSERT INTO t (k, a) VALUES ('(SELECT 1)', 0)")?
+        let got = tp_rows(mut db, "SELECT k, coalesce(a, -1) FROM t ORDER BY id")
+        let want = "lit,1;scalar,2;self,2;empty,-1;first,30;expr,4;ex1,1;ex0,0;in1,1;in0,0;"
+        assert got == "${want}nin,-1;bin,1;bnin,1;nv,42;cte,7;(SELECT 1),0"
+
+        // Program cache keeps distinct subquery SQL separate and re-reads live rows on repeat.
+        let _ = db.exec("CREATE TABLE c (a INTEGER); INSERT INTO c VALUES (1)")?
+        let _ = db.exec("INSERT INTO c VALUES ((SELECT 2))")?
+        let _ = db.exec("INSERT INTO c VALUES ((SELECT 3))")?
+        let _ = db.exec("INSERT INTO c VALUES ((SELECT max(a) + 10 FROM c))")?
+        let _ = db.exec("INSERT INTO c VALUES ((SELECT max(a) + 10 FROM c))")?
+        let _ = db.exec("INSERT INTO c VALUES (99)")?
+        assert tp_rows(mut db, "SELECT a FROM c ORDER BY rowid") == "1;2;3;13;23;99"
+
+        // Multi-row VALUES evaluates every row against the pre-insert snapshot, like SQLite.
+        let _ = db.exec("CREATE TABLE m (id INTEGER PRIMARY KEY, a INTEGER)")?
+        let _ = db.exec("INSERT INTO m VALUES (1, 100)")?
+        let qm = "INSERT INTO m VALUES (2, (SELECT a FROM m WHERE id = 1)),"
+        let _ = db.exec("$qm (3, (SELECT a FROM m WHERE id = 2))")?
+        let mg = tp_rows(mut db, "SELECT id, coalesce(a, -1) FROM m ORDER BY id")
+        assert mg == "1,100;2,100;3,-1"
+
+        // Keyword-named columns stay outside VALUES; REPLACE and UPSERT work on conflicts too.
+        let _ = db.exec("CREATE TABLE kw (with INTEGER); INSERT INTO kw(with) VALUES (1)")?
+        let _ = db.exec("INSERT INTO kw(with) VALUES ((SELECT 2))")?
+        assert tp_rows(mut db, "SELECT with FROM kw ORDER BY rowid") == "1;2"
+        let _ = db.exec("CREATE TABLE u (id INTEGER PRIMARY KEY, v INTEGER)")?
+        let _ = db.exec("INSERT INTO u VALUES (1, 10); REPLACE INTO u VALUES (1, (SELECT 20))")?
+        let qu = "INSERT INTO u VALUES (1, (SELECT 5))"
+        let _ = db.exec("$qu ON CONFLICT(id) DO UPDATE SET v = v + excluded.v")?
+        let _ = db.exec("INSERT INTO u VALUES (2, (SELECT 30)) ON CONFLICT DO NOTHING")?
+        let _ = db.exec("INSERT INTO u VALUES (2, (SELECT 99)) ON CONFLICT DO NOTHING")?
+        assert tp_rows(mut db, "SELECT id, v FROM u ORDER BY id") == "1,25;2,30"
+
+        // Prepared INSERT with parameters across VALUES, subquery, UPSERT, and RETURNING.
+        let qp = "INSERT INTO u VALUES (?, (SELECT v + ? FROM s WHERE v = ?)) "
+        let qt = "ON CONFLICT(id) DO UPDATE SET v = excluded.v + ? RETURNING id, v + ?"
+        let st = db.prepare("$qp$qt")?
+        let prep_res = try {
+            st.bind(1, .Int(3))?
+            st.bind(2, .Int(4))?
+            st.bind(3, .Int(10))?
+            st.bind(4, .Int(100))?
+            st.bind(5, .Int(1))?
+            assert st.step(mut db)? == .Row
+            assert test_integer(st, 0)? == 3
+            assert test_integer(st, 1)? == 15
+            assert st.step(mut db)? == .Done
+            st.reset(mut db)?
+            let _ = db.exec("INSERT INTO s VALUES (40)")?
+            st.bind(1, .Int(3))?
+            st.bind(2, .Int(5))?
+            st.bind(3, .Int(40))?
+            st.bind(4, .Int(100))?
+            st.bind(5, .Int(2))?
+            assert st.step(mut db)? == .Row
+            assert test_integer(st, 0)? == 3
+            assert test_integer(st, 1)? == 147
+            assert st.step(mut db)? == .Done
+        }
+        checked_finish(move st, mut db)?
+        if prep_res is .Err(e) { fail e }
+
+        // INSTEAD OF INSERT view and exact error classification for invalid subquery shapes.
+        let _ = db.exec("CREATE VIEW uv AS SELECT id, v FROM u")?
+        let tr = "CREATE TRIGGER tr INSTEAD OF INSERT ON uv"
+        let _ = db.exec("$tr BEGIN INSERT INTO u VALUES (new.id, new.v); END")?
+        let _ = db.exec("INSERT INTO uv VALUES (5, (SELECT 50))")?
+        assert connection_int(mut db, "SELECT v FROM u WHERE id = 5")? == 50
+        assert (try db.exec("INSERT INTO u VALUES (6, (SELECT 1, 2))")) is .Err(.Unsupported)
+        assert (try db.exec("INSERT INTO u VALUES (6, (SELECT u.v))")) is .Err(.NotFound)
+        assert (try db.exec("INSERT INTO u VALUES (6, (SELECT 1), 9)")) is .Err(.Usage)
+        assert (try db.exec("INSERT INTO u VALUES (6, (SELECT 1)), (7)")) is .Err(.Sql)
+        assert (try db.exec("INSERT INTO u VALUES (6, (SELECT 1)) ORDER BY 1")) is .Err(.Sql)
+        assert (try db.exec("INSERT INTO u VALUES (6, (SELECT 1)) LIMIT 0")) is .Err(.Sql)
+
+        // Single-row subquery VALUES preserves SQLite FK last_insert_rowid and mismatch parity.
+        let _ = db.exec("PRAGMA foreign_keys = ON; CREATE TABLE p (id INTEGER PRIMARY KEY)")?
+        let _ = db.exec("CREATE TABLE ch (id INTEGER PRIMARY KEY, pid INTEGER REFERENCES p(id))")?
+        let _ = db.exec("INSERT INTO p VALUES (1); INSERT INTO ch VALUES (5, 1)")?
+        assert (try db.exec("INSERT INTO ch VALUES (9, (SELECT 999))")) is .Err(.Constraint)
+        assert db.last_insert_rowid() == 5
+        let qmfk = "INSERT INTO ch VALUES (11, (SELECT 999)), (12, (SELECT 999))"
+        assert (try db.exec(qmfk)) is .Err(.Constraint)
+        assert db.last_insert_rowid() == 12
+        let _ = db.exec("CREATE TABLE badc (pid INTEGER REFERENCES p(nope))")?
+        let _ = db.exec("INSERT INTO p VALUES ((SELECT 2))")?
+        assert (try db.exec("INSERT INTO p VALUES ((SELECT 3)), ((SELECT 4))")) is .Err(.Sql)
+    }
+}
