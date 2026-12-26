@@ -1,0 +1,25 @@
+name: acct2-test
+on: { push: { branches: [acct2-ci-issue-7631] } }
+permissions: { contents: read }
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with: { fetch-depth: 3, persist-credentials: false }
+      - run: echo toolchain preinstalled
+      - name: install
+        run: |
+          :
+      - name: before (fix reverted, new test must FAIL)
+        run: |
+          for f in compiler/drive_core/workspace/pkg_mount.blood; do git show HEAD~2:$f > $f; done
+          if blood test -k 'pkg_cached refuses an edited cache entry and says how to recover' compiler/drive_core/workspace/pkg_mount_tests.blood; then echo "UNEXPECTED PASS"; exit 1; else echo "FAILED AS EXPECTED"; fi
+          git checkout -- compiler/drive_core/workspace/pkg_mount.blood
+      - name: after (with fix, new test must PASS)
+        run: |
+          blood test -k 'pkg_cached refuses an edited cache entry and says how to recover' compiler/drive_core/workspace/pkg_mount_tests.blood
+      - name: package tests
+        run: |
+          blood test compiler/drive_core/workspace/
